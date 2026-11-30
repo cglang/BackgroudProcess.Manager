@@ -1,8 +1,10 @@
-using System.Text;
+using BackgroudProcess.Manager.Cli;
+using BackgroudProcess.Manager.Configuration;
+using BackgroudProcess.Manager.Ipc;
 
 namespace BackgroudProcess.Manager
 {
-    internal class Program
+    internal static class Program
     {
 #if DEBUG
         public static string BasePath => AppDomain.CurrentDomain.BaseDirectory;
@@ -11,393 +13,218 @@ namespace BackgroudProcess.Manager
         {
             get
             {
-                var userpath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                return Path.Combine(userpath, ".config");
+                var userPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                return Path.Combine(userPath, ".config", "bpm");
             }
         }
 #endif
 
-        private const int MaxPathWidth = 80;
+        /// <summary>--quiet：后台模式下不往控制台输出（只写 daemon.log）。</summary>
+        public static bool Quiet { get; private set; }
 
-        static async Task Main(string[] args)
+        private static async Task<int> Main(string[] args)
         {
+            if (Console.IsOutputRedirected)
+            {
+                // 管道/文件重定向时统一用 UTF-8，避免中文输出变成 OEM 代码页
+                try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); } catch { }
+            }
+
             try
             {
-                await Run(args);
+                return await RunAsync(args).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[error]: {ex.Message}");
+                Console.WriteLine($"[error] {ex.Message}");
+                return 1;
             }
         }
 
-        static async Task Run(string[] args)
+        private static async Task<int> RunAsync(string[] args)
         {
-            var options = DragOptionsManager.GetDragOptions();
+            args = ExtractOptions(args, out var configPath);
 
-            // 不带任何参数：列出全部配置
-            if (args.Length == 0)
-            {
-                ShowList(options);
-                return;
-            }
+            if (args.Length == 0) return ListCommand.Run(configPath);
 
-            switch (args[0].ToLowerInvariant())
+            var command = args[0].ToLowerInvariant();
+            var rest = args.Length > 1 ? args[1..] : [];
+
+            switch (command)
             {
                 case "list":
                 case "ls":
                 case "status":
-                    ShowList(options);
-                    return;
+                    return ListCommand.Run(configPath);
 
-                case "update":
-                    Update(options);
-                    break;
+                case "daemon":
+                case "daemonize":
+                    return await DaemonCommand.RunAsync(configPath, rest).ConfigureAwait(false);
+
+                case "start":
+                case "run":
+                    return SendCommand(configPath, "start", rest, "<名称|序号>");
+
+                case "stop":
+                    return SendCommand(configPath, "stop", rest, "<名称|序号>");
+
+                case "restart":
+                case "rs":
+                    return SendCommand(configPath, "restart", rest, "<名称|序号>");
 
                 case "add":
-                    Add(options, args);
-                    break;
+                case "new":
+                    return EntryCommands.Add(configPath, rest);
 
                 case "remove":
                 case "rm":
                 case "delete":
-                    Remove(options, args);
-                    break;
-
-                case "start":
-                case "run":
-                    Start(options, args);
-                    break;
-
-                case "stop":
-                    Stop(options, args);
-                    break;
+                    return EntryCommands.Remove(configPath, rest);
 
                 case "edit":
-                    Edit(options, args);
-                    break;
+                    return EntryCommands.Edit(configPath, rest);
+
+                case "logs":
+                case "log":
+                    return LogsCommand.Run(configPath, rest);
+
+                case "reload":
+                    return EntryCommands.Reload();
+
+                case "config":
+                    return ShowConfig(configPath);
+
+                case "version":
+                case "-v":
+                case "--version":
+                    Console.WriteLine(AppInfo.Display);
+                    return 0;
 
                 case "help":
                 case "-h":
                 case "--help":
                 case "-?":
                     ShowHelp();
-                    return;
-
-                case "version":
-                case "-v":
-                case "--version":
-                    Console.WriteLine(AppInfo.Display);
-                    return;
+                    return 0;
 
                 default:
-                    Console.WriteLine($"未知命令: {args[0]}");
+                    Console.WriteLine($"未知命令: {command}");
                     ShowHelp();
-                    return;
-            }
-
-            await DragOptionsManager.SaveOptionsAsync(options);
-        }
-
-        /// <summary>按「自动运行」开关声明式同步所有进程。</summary>
-        static void Update(List<DragOptions> options)
-        {
-            foreach (var drag in options)
-            {
-                if (drag.AutoRun && ProcessUtil.GetState(drag.Pid) == State.Stop)
-                {
-                    if (TryStart(drag, out var error)) Console.WriteLine($"启动:{drag.Name}");
-                    else Console.WriteLine($"启动失败:{drag.Name} - {error}");
-                }
-                if (!drag.AutoRun && ProcessUtil.GetState(drag.Pid) == State.Run)
-                {
-                    ProcessUtil.StopProcess(drag.Pid);
-                    drag.Pid = 0;
-                    drag.State = State.Stop;
-                    Console.WriteLine($"停止:{drag.Name}");
-                }
+                    return 1;
             }
         }
 
-        static void Add(List<DragOptions> options, string[] args)
+        private static int SendCommand(string? configPath, string verb, string[] rest, string usage)
         {
-            if (args.Length < 3)
+            if (rest.Length == 0)
             {
-                Console.WriteLine("用法: add <名称> <路径> [true|false]");
-                return;
+                Console.WriteLine($"用法: bpm {verb} {usage}");
+                return 1;
             }
 
-            var name = args[1];
-            var binPath = args[2];
-            var autoRun = args.Length >= 4 && bool.TryParse(args[3], out var parsed) && parsed;
+            var name = rest[0];
 
-            if (options.Any(o => o.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
-            {
-                Console.WriteLine($"已存在同名项: {name}");
-                return;
-            }
-
-            options.Add(new DragOptions
-            {
-                Pid = 0,
-                Name = name,
-                State = State.Stop,
-                AutoRun = autoRun,
-                BinPath = binPath
-            });
-
-            Console.WriteLine($"已添加: {name}");
-            ShowList(options);
-        }
-
-        static void Remove(List<DragOptions> options, string[] args)
-        {
-            if (args.Length < 2)
-            {
-                Console.WriteLine("用法: remove <编号|名称>");
-                return;
-            }
-
-            var target = Resolve(options, args[1]);
-            if (target is null)
-            {
-                Console.WriteLine($"未找到: {args[1]}");
-                return;
-            }
-
-            options.Remove(target);
-            Console.WriteLine($"已移除: {target.Name}");
-            ShowList(options);
-        }
-
-        static void Start(List<DragOptions> options, string[] args)
-        {
-            if (args.Length < 2)
-            {
-                Console.WriteLine("用法: start|run <编号|名称>");
-                return;
-            }
-
-            var opt = Resolve(options, args[1]);
-            if (opt is null)
-            {
-                Console.WriteLine($"未找到: {args[1]}");
-                return;
-            }
-
-            if (ProcessUtil.GetState(opt.Pid) == State.Run)
-            {
-                Console.WriteLine($"已在运行: {opt.Name} (pid={opt.Pid})");
-                return;
-            }
-
-            if (!TryStart(opt, out var error))
-            {
-                Console.WriteLine($"启动失败: {opt.Name} - {error}");
-                return;
-            }
-
-            Console.WriteLine($"已启动: {opt.Name} (pid={opt.Pid})");
-            ShowList(options);
-        }
-
-        static void Stop(List<DragOptions> options, string[] args)
-        {
-            if (args.Length < 2)
-            {
-                Console.WriteLine("用法: stop <编号|名称>");
-                return;
-            }
-
-            var opt = Resolve(options, args[1]);
-            if (opt is null)
-            {
-                Console.WriteLine($"未找到: {args[1]}");
-                return;
-            }
-
-            if (ProcessUtil.GetState(opt.Pid) == State.Stop)
-            {
-                opt.Pid = 0;
-                opt.State = State.Stop;
-                Console.WriteLine($"未在运行: {opt.Name}");
-                return;
-            }
-
-            ProcessUtil.StopProcess(opt.Pid);
-            opt.Pid = 0;
-            opt.State = State.Stop;
-            Console.WriteLine($"已停止: {opt.Name}");
-            ShowList(options);
-        }
-
-        static void Edit(List<DragOptions> options, string[] args)
-        {
-            if (args.Length < 4)
-            {
-                Console.WriteLine("用法: edit <编号|名称> <binPath|autoRun> <值>");
-                return;
-            }
-
-            var opt = Resolve(options, args[1]);
-            if (opt is null)
-            {
-                Console.WriteLine($"未找到: {args[1]}");
-                return;
-            }
-
-            var value = args[3];
-            switch (args[2].ToLowerInvariant())
-            {
-                case "binpath":
-                    opt.BinPath = value;
-                    Console.WriteLine($"已更新 binPath: {opt.Name} -> {opt.BinPath}");
-                    break;
-                case "autorun":
-                    if (!bool.TryParse(value, out var autoRun))
-                    {
-                        Console.WriteLine("autoRun 必须是 true 或 false");
-                        return;
-                    }
-                    opt.AutoRun = autoRun;
-                    Console.WriteLine($"已更新 autoRun: {opt.Name} -> {autoRun}");
-                    break;
-                default:
-                    Console.WriteLine("只支持编辑: binPath, autoRun");
-                    return;
-            }
-
-            ShowList(options);
-        }
-
-        static bool TryStart(DragOptions opt, out string error)
-        {
+            // 序号 / 大小写统一成配置里的真实名称
             try
             {
-                opt.Pid = ProcessUtil.StartProcess(opt.BinPath);
-                opt.State = State.Run;
-                error = string.Empty;
-                return opt.Pid > 0;
+                var entry = AppConfig.Load(configPath).Find(name);
+                if (entry is not null) name = entry.Name;
             }
-            catch (Exception ex)
+            catch { /* 配置读不了就让守护进程自己报错 */ }
+
+            var response = PipeClient.TrySend(new IpcRequest(verb, [name]));
+            if (response is null)
             {
-                opt.Pid = 0;
-                opt.State = State.Stop;
-                error = ex.Message;
-                return false;
+                Console.WriteLine("守护进程未运行，请先执行: bpm daemon --detach");
+                return 1;
             }
+
+            Console.WriteLine(response.Message);
+            return response.Success ? 0 : 1;
         }
 
-        /// <summary>参数先按编号（从 1 开始的序号）解析，再按名称匹配。</summary>
-        static DragOptions? Resolve(List<DragOptions> options, string arg)
+        private static int ShowConfig(string? configPath)
         {
-            if (int.TryParse(arg, out var index))
-                return index >= 1 && index <= options.Count ? options[index - 1] : null;
+            var config = AppConfig.Load(configPath);
 
-            return options.FirstOrDefault(o => o.Name.Equals(arg, StringComparison.OrdinalIgnoreCase));
+            Console.WriteLine($"配置文件: {config.FilePath}");
+            Console.WriteLine($"日志目录: {config.Daemon.LogDirectory}");
+            Console.WriteLine($"检查间隔: {config.Daemon.PollSeconds}s");
+            Console.WriteLine($"条目数量: {config.Entries.Count}");
+            Console.WriteLine($"守护进程: {(PipeClient.IsAvailable() ? "运行中" : "未运行")}");
+
+            return 0;
         }
 
-        static void ShowList(List<DragOptions> options)
+        /// <summary>剥离全局选项：--config/-c、--quiet/-q。</summary>
+        private static string[] ExtractOptions(string[] args, out string? configPath)
         {
-            if (options.Count == 0)
-            {
-                Console.WriteLine("暂无配置，使用: bpm add <名称> <路径> [true|false]");
-                return;
-            }
+            configPath = Environment.GetEnvironmentVariable("BPM_CONFIG");
+            var list = new List<string>(args.Length);
 
-            var headers = new[] { "序号", "名称", "运行状态", "路径", "自动运行" };
-            var rows = new List<string[]>(options.Count);
-
-            for (var i = 0; i < options.Count; i++)
+            for (var i = 0; i < args.Length; i++)
             {
-                var opt = options[i];
-                rows.Add(new[]
+                var arg = args[i];
+
+                if (arg is "--config" or "-c")
                 {
-                    (i + 1).ToString(),
-                    string.IsNullOrWhiteSpace(opt.Name) ? "-" : opt.Name,
-                    ProcessUtil.GetState(opt.Pid) == State.Run ? "运行中" : "已停止",
-                    string.IsNullOrWhiteSpace(opt.BinPath) ? "-" : Truncate(opt.BinPath, MaxPathWidth),
-                    opt.AutoRun ? "是" : "否"
-                });
+                    if (i + 1 < args.Length) configPath = args[++i];
+                    continue;
+                }
+
+                if (arg.StartsWith("--config=", StringComparison.Ordinal))
+                {
+                    configPath = arg["--config=".Length..];
+                    continue;
+                }
+
+                if (arg is "--quiet" or "-q")
+                {
+                    Quiet = true;
+                    continue;
+                }
+
+                list.Add(arg);
             }
 
-            var widths = new int[headers.Length];
-            for (var c = 0; c < headers.Length; c++)
-            {
-                widths[c] = DisplayWidth(headers[c]);
-                foreach (var row in rows)
-                    widths[c] = Math.Max(widths[c], DisplayWidth(row[c]));
-            }
-
-            Console.WriteLine(Row(headers, widths));
-            Console.WriteLine(string.Join("  ", widths.Select(w => new string('-', w))));
-            foreach (var row in rows)
-                Console.WriteLine(Row(row, widths));
+            return list.ToArray();
         }
 
-        static void ShowHelp()
+        private static void ShowHelp()
         {
             Console.WriteLine();
             Console.WriteLine("""
                 用法: bpm [命令] [参数]
 
-                  bpm / bpm list               列出全部配置（表格）
-                  bpm update                   按「自动运行」开关启动/停止（计划任务用）
-                  bpm add <名称> <路径> [true|false]
-                  bpm run|start <编号|名称>    启动进程
-                  bpm stop <编号|名称>         停止进程
-                  bpm remove <编号|名称>       删除配置
-                  bpm edit <编号|名称> <binPath|autoRun> <值>
-                  bpm version                  查看版本号
+                  bpm / bpm list                列出配置与运行状态
+                  bpm daemon                    前台运行守护进程
+                  bpm daemon --detach          后台启动守护进程（推荐）
+                  bpm daemon stop              停止守护进程
+                  bpm daemon status            查看守护进程信息
 
-                编号就是列表从上往下的序号（从 1 开始），也可以直接写名称。
+                  bpm start|run   <名称|序号>   启动子进程
+                  bpm stop        <名称|序号>   停止子进程（之后不会再自动拉起）
+                  bpm restart|rs  <名称|序号>   重启子进程
+
+                  bpm logs [名称|序号] [-n 100] [-f]
+                                                查看子进程日志，-f 跟随输出
+                  bpm add    <名称> <路径> [选项]  新增条目（bpm add -h 查看选项）
+                  bpm remove <名称|序号>        删除条目
+                  bpm edit   <名称|序号> <键> <值>
+                                                修改 path/args/cwd/auto_start/restart
+                  bpm reload                    让守护进程重新读取配置
+                  bpm config                    显示配置与日志路径
+                  bpm version                   查看版本号
+
+                全局选项:
+                  --config, -c <文件>           指定配置文件（默认 ~/.config/bpm.ini）
+                  --quiet,  -q                  后台模式静默（只写日志）
+
+                条目（子进程）的三种维护方式，在 [名称] 段里配置:
+                  auto_start=true  restart=always   自启动，失败后一直重试
+                  auto_start=true  restart=never    自启动，退出后不再重启
+                  auto_start=false                  不自动启动，手动 bpm start
                 """);
-        }
-
-        static string Row(string[] cells, int[] widths)
-        {
-            var sb = new StringBuilder();
-            for (var i = 0; i < cells.Length; i++)
-            {
-                if (i > 0) sb.Append("  ");
-                sb.Append(cells[i]);
-                sb.Append(' ', Math.Max(0, widths[i] - DisplayWidth(cells[i])));
-            }
-            return sb.ToString().TrimEnd();
-        }
-
-        /// <summary>按控制台显示宽度计算（中日韩全角字符按 2 列）。</summary>
-        static int DisplayWidth(string text)
-        {
-            var width = 0;
-            foreach (var ch in text)
-                width += IsWide(ch) ? 2 : 1;
-            return width;
-        }
-
-        static bool IsWide(char ch) =>
-            ch is >= '\u1100' and <= '\u115F'
-                or >= '\u2E80' and <= '\uA4CF'
-                or >= '\uAC00' and <= '\uD7A3'
-                or >= '\uF900' and <= '\uFAFF'
-                or >= '\uFE30' and <= '\uFE6F'
-                or >= '\uFF00' and <= '\uFF60'
-                or >= '\uFFE0' and <= '\uFFE6';
-
-        static string Truncate(string text, int maxWidth)
-        {
-            if (DisplayWidth(text) <= maxWidth) return text;
-
-            var sb = new StringBuilder();
-            var width = 0;
-            foreach (var ch in text)
-            {
-                var w = IsWide(ch) ? 2 : 1;
-                if (width + w > maxWidth - 3) break;
-                sb.Append(ch);
-                width += w;
-            }
-            return sb.Append("...").ToString();
         }
     }
 }

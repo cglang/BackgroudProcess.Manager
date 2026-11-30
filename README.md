@@ -1,162 +1,199 @@
 # BackgroudProcess.Manager（bpm）
 
-一个极简的命令行后台进程管理器。通过命令行登记若干「名字 → 可执行文件路径」的条目，并用 `update` 命令按 `autoRun` 开关自动拉起 / 停止进程，适合放进计划任务或启动脚本里周期性执行。
+一个极简的 Windows 后台进程守护工具：用一份 INI 配置声明「要跑哪些程序」，由 `bpm daemon` 常驻检查、拉起、重启，并把子进程的控制台输出落盘。
 
 - 程序名（AssemblyName）：`bpm`
-- 版本：`v0.0.2`
-- 作者：`cglang`
-- 目标框架：.NET 10
-- 发布方式：AOT（`PublishAot=true`），发布产物无运行时依赖
+- 版本：`v0.1.0`
+- 目标框架：.NET 10（AOT 发布，单个 exe，无运行时依赖）
+- 运行平台：Windows
+
+## 架构
+
+```
+bpm.exe                    CLI（人机入口）
+  │  命名管道 \\.\pipe\bpm-<用户>-<会话>
+  ▼
+bpm daemon                守护进程（唯一执行者）
+  ├─ Supervisor            对账循环：配置 ↔ 子进程
+  ├─ ChildProcess × N      拉起 / 等待退出 / 退避重启 / 输出泵
+  ├─ JobObject             守护进程异常死亡时连带结束子进程
+  └─ 日志                  logs/<名称>.log、logs/daemon.log
+```
+
+职责边界：
+
+| 组件 | 职责 |
+| --- | --- |
+| `bpm.ini`（配置文件） | 唯一事实来源：跑什么、怎么跑、要不要自动拉 |
+| `bpm daemon` | 唯一的「拉起 / 停止 / 重启」执行者，同时负责日志落盘 |
+| `bpm <命令>` | 只改配置 + 通过管道通知守护进程，不直接动子进程 |
+
+守护进程与 CLI 之间没有配置文件写入竞争：**守护进程只读配置，CLI 只写配置**，写配置时用「临时文件 + 原子替换」，守护进程按修改时间自动重载。
 
 ## 配置文件
 
-配置为纯文本，一行一条记录，默认位置：
+INI 格式，默认位置：
 
-| 环境 | 配置文件位置 |
+| 环境 | 配置文件 |
 | --- | --- |
-| Release 编译 | `~/.config/drag.conf` |
-| DEBUG 编译 | 程序所在目录 `drag.conf` |
+| Release | `%USERPROFILE%\.config\bpm\bpm.ini` |
+| DEBUG | 程序所在目录 `bpm.ini` |
 
-每行格式（由 `|` 分隔的键值对）：
+可用全局选项 `--config <文件>` 或环境变量 `BPM_CONFIG` 指定其他路径。日志默认在同目录的 `logs/` 下。
 
+```ini
+; 注释必须独占一行（不要写在值后面，因为 args 里可能有分号）
+
+[web]
+path = C:\apps\web\web.exe
+args = --port 8080
+cwd = C:\apps\web
+auto_start = true
+restart = always
+
+[worker]
+path = C:\apps\worker\worker.exe
+args = --once
+auto_start = true
+restart = never
+
+[debug-tool]
+path = C:\tools\profile.exe
+auto_start = false
 ```
-pid=12345|state=1|autoRun=True|name=nginx|binPath=C:\tools\nginx.exe
+
+每个 `[段名]` 就是一个条目，段名即 `bpm start/stop/logs` 里用的名称。
+
+| 键 | 说明 | 默认 |
+| --- | --- | --- |
+| `path` | 可执行文件 / 脚本路径（必填）。支持 `%ENV%`、`~`，相对路径相对于配置文件目录 | - |
+| `args` | 传给子进程的命令行，原样传给 `ProcessStartInfo.Arguments` | 空 |
+| `cwd` | 工作目录 | `path` 所在目录 |
+| `auto_start` | 守护进程启动时是否自动拉起 | `true` |
+| `restart` | `always` = 退出后一直重试；`never` = 退出后不再重启 | `always` |
+| `encoding` | 日志解码编码，中文控制台程序可写 `gbk` | `utf-8` |
+| `log` | 自定义日志文件路径 | `logs/<名称>.log` |
+
+`[defaults]` 段可以给所有条目提供默认值（条目里写了就覆盖）：
+
+```ini
+[defaults]
+auto_start = true
+encoding = gbk
 ```
 
-| 字段 | 说明 |
+`[daemon]` 段控制守护进程本身：
+
+```ini
+[daemon]
+poll = 5                    ; 状态检查间隔（秒）
+log_dir = logs              ; 日志目录，相对配置文件目录
+log_max_mb = 10             ; 单个日志文件上限
+log_keep = 3                ; 保留的轮转文件个数
+stop_timeout = 5            ; 先请求关闭，超时后强杀进程树
+kill_children_on_exit = true ; 守护进程被强杀时是否连带结束子进程
+```
+
+### 三种维护方式
+
+| 需求 | 配置 |
 | --- | --- |
-| `pid` | 最近一次启动的进程 ID，`0` 表示未启动 |
-| `state` | `0` = Stop，`1` = Run |
-| `autoRun` | `true` / `false`，是否期望保持运行 |
-| `name` | 条目名，命令中用它来引用 |
-| `binPath` | 可执行文件的完整路径（工作目录取该文件所在目录） |
+| 自启动，失败后一直重启 | `auto_start = true` + `restart = always` |
+| 自启动，失败后不重启 | `auto_start = true` + `restart = never` |
+| 不自动启动（手动 `bpm start`） | `auto_start = false` |
 
-> 首次运行时如果配置文件不存在，程序会创建一个空文件并提示一行错误，再次执行命令即可。
+`restart = always` 使用退避重试：连续失败按 1、2、4、8、16、30 秒递增，稳定运行 60 秒后重新从 1 秒开始，永不放弃。
 
 ## 安装 / 构建
 
 ```bash
-# 调试构建
-dotnet build
-
-# 发布（AOT，生成单个可执行文件 bpm）
-dotnet publish -c Release -r win-x64
+dotnet build                 # 调试构建
+dotnet publish -c Release -r win-x64   # AOT 发布
 ```
 
-发布产物默认在 `BackgroudProcess.Manager/bin/Release/net10.0/publish/`，把 `bpm(.exe)` 放到 PATH 中即可全局使用。
+产物：`BackgroudProcess.Manager/bin/Release/net10.0-windows7.0/win-x64/publish/bpm.exe`，把它放进 PATH 即可。
 
-## 命令用法
+## 命令
 
 ```bash
-bpm                         # 等同于 bpm list：以表格列出全部配置
-bpm list | ls | status      # 同上
-bpm update                  # 按 autoRun 同步所有进程
-bpm add <name> <binPath> [autoRun]
-bpm run | start <编号|名称>   # 启动
-bpm stop <编号|名称>          # 停止
-bpm remove <编号|名称>        # 删除
-bpm edit <编号|名称> <binPath|autoRun> <value>
-bpm version                 # 查看版本号（也可用 -v / --version）
+bpm / bpm list                 # 列出配置与运行状态（默认命令）
+bpm daemon                     # 前台运行守护进程（调试用，Ctrl+C 退出）
+bpm daemon --detach            # 后台启动守护进程（推荐）
+bpm daemon status              # 守护进程信息
+bpm daemon stop                # 停止守护进程（会先停掉全部子进程）
+
+bpm start|run   <名称|序号>     # 启动子进程
+bpm stop        <名称|序号>     # 停止子进程
+bpm restart|rs  <名称|序号>     # 重启子进程
+
+bpm logs [名称|序号] [-n 100] [-f]   # 查看日志，-f 跟随输出（tail -f）
+bpm add    <名称> <路径> [选项]
+bpm remove <名称|序号>
+bpm edit   <名称|序号> <键> <值>
+
+bpm reload                     # 让守护进程立即重读配置
+bpm config                     # 显示配置文件 / 日志目录 / 守护进程状态
+bpm version
 ```
 
-`<编号>` 就是表格里从上往下的「序号」（从 1 开始），也可以直接写名称；数字优先按编号解析。
+`<序号>` 是 `bpm list` 表格里从上往下的序号（从 1 开始），数字优先按序号解析，也可以直接写名称。
 
-参数无法识别时会打印命令帮助。
+全局选项：`--config, -c <文件>`、`--quiet, -q`（后台模式只写日志）。
 
-### 无参数 / list — 查看配置列表
+### add 选项
 
 ```bash
-bpm
+bpm add web "C:\apps\web\web.exe" --args "--port 8080" --cwd "C:\apps\web"
+bpm add worker "C:\apps\worker\worker.exe" --no-auto --restart never --encoding gbk
 ```
 
-输出表格：
+| 选项 | 说明 |
+| --- | --- |
+| `--args, -a <参数>` | 传给子进程的参数 |
+| `--cwd, -w <目录>` | 工作目录 |
+| `--auto` / `--no-auto, -n` | 是否自动启动（默认 `--auto`） |
+| `--restart, -r <always\|never>` | 退出后是否重试（默认 `always`） |
+| `--encoding, -e <编码>` | 日志解码编码 |
+| `--log <文件>` | 自定义日志文件 |
 
-```
-序号  名称    运行状态  路径                             自动运行
-----  ------  --------  -------------------------------  --------
-1     nginx   运行中    C:\tools\nginx\nginx.exe         是
-2     记事本  已停止    C:\Windows\System32\notepad.exe  否
-```
+### 状态说明
 
-「运行状态」是根据已记录的 `pid` 实时判断进程是否存活得出的；路径过长时会截断显示（不改动配置）。
+| 状态 | 含义 |
+| --- | --- |
+| 运行中 | 子进程存活 |
+| 启动中 | 正在拉起 |
+| 等待重启 | 已退出或启动失败，退避等待后重试 |
+| 已失败 | 启动失败 / 异常退出且 `restart = never`，不再重试 |
+| 已退出 | 正常退出且 `restart = never` |
+| 已停止 | 从未启动，或被手动 `bpm stop` |
+| 未守护 | 守护进程没在运行，只能看到配置 |
 
-### update — 声明式同步（核心命令）
+## 日志
 
-```bash
-bpm update
-```
+- 子进程的 stdout / stderr 全部写入 `logs/<名称>.log`，同时记录 `[bpm] 启动 pid=…` / `[bpm] 进程退出 (code=…)` 这类生命周期事件。
+- 超过 `log_max_mb` 自动轮转：`name.log` → `name.1.log` → `name.2.log` …，保留 `log_keep` 个。
+- 守护进程自身的日志在 `logs/daemon.log`，带时间戳。
+- 日志文件统一用 UTF-8 保存；子进程输出用 `encoding` 指定的编码解码（中文程序建议 `gbk`）。
 
-遍历所有条目：
+## 开机自启
 
-- `autoRun=true` 且进程未运行 → 启动它
-- `autoRun=false` 且进程正在运行 → 杀掉它
+守护进程用「用户 + 会话」命名管道，所以推荐用**登录时触发**的计划任务：
 
-执行过程中会打印 `启动:<name>` / `停止:<name>`。适合做成定时任务反复调用，实现「保持运行」的效果。
+```bat
+schtasks /create /tn bpm-daemon ^
+  /tr "\"C:\tools\bpm.exe\" daemon --quiet" ^
+  /sc onlogon /f
 
-### add — 新增条目
-
-```bash
-bpm add api "C:\apps\api\api.exe" true
-```
-
-- `autoRun` 可选，缺省 `false`，只接受 `True`/`False`（不区分大小写）
-- 名称已存在时会拒绝添加
-- 新增的条目不检查进程，`pid` 记为 `0`、状态为 `Stop`
-
-### remove — 删除条目
-
-```bash
-bpm remove 2        # 删掉编号为 2 的条目
-bpm remove api      # 也可以按名称
-```
-
-只删除配置条目，不会去杀进程；如需先停止请先执行 `bpm stop <name>`。
-
-### start / stop — 手动控制
-
-```bash
-bpm run 1         # 立即启动编号 1（run 与 start 等价）
-bpm stop 1        # 杀掉进程，pid 归零，autoRun 不变
+schtasks /run    /tn bpm-daemon
+schtasks /delete /tn bpm-daemon /f
 ```
 
-`start` 会写回 `state=Run`，但**不会**修改 `autoRun`，因此下一次 `bpm update` 若 `autoRun=false` 会把它再停掉。
+`/sc onstart` 会在会话 0 里跑，和交互式会话的 CLI 不是同一个实例，除非改成 `Global\` 命名并要求管理员权限——本项目默认不做这种「真服务」模式。
 
-### edit — 修改条目字段
+## 设计取舍
 
-```bash
-bpm edit 1 "C:\apps\api\api-v2.exe"   # 改 binPath
-bpm edit 1 autoRun true               # 改 autoRun
-```
-
-只支持修改 `binPath` 与 `autoRun` 两个字段，其余字段会提示错误。字段名不区分大小写。
-
-## 常见用法示例
-
-```bash
-# 1. 注册两个常驻服务
-bpm add web "C:\apps\web\web.exe" true
-bpm add worker "C:\apps\worker\worker.exe" true
-
-# 2. 立刻全部拉起（也可以直接 start 单个）
-bpm update
-
-# 3. 查看是否都在跑
-bpm
-
-# 4. 让 worker（假设编号 2）不再自动运行，并停掉它
-bpm edit 2 autoRun false
-bpm update
-
-# 5. 彻底移除 web（假设编号 1）
-bpm stop 1
-bpm remove 1
-```
-
-配合 Windows 计划任务，每隔几分钟执行一次 `bpm update` 即可实现进程守护。
-
-## 注意事项
-
-- `stop` 与 `update` 停止进程时使用 `Process.Kill()`（强制结束，不发送优雅退出信号）。
-- `pid` 会被持久化，因此机器重启后若 PID 被其他进程复用，可能出现状态误判；此时对目标执行一次 `stop` 或在 `update` 前用 `start` 重置即可。
-- 所有 `binPath` 请使用绝对路径，启动时会把工作目录设置为该文件所在目录。
-- 命令执行结束都会把当前内存中的条目整体写回配置文件（包括 `remove` / `edit` 等操作）。
+- **子进程归属**：所有子进程被挂进一个 Job Object（`KILL_ON_JOB_CLOSE`）。守护进程正常退出会先停子进程；被强杀 / 崩溃时系统也会一并结束它们，不留孤儿。不想这样就把 `kill_children_on_exit` 设为 `false`（此时崩溃会留下孤儿进程）。
+- **手动停止是粘性的**：`bpm stop` 之后守护进程不会自己把它拉起来，只有 `bpm start` / `bpm restart` 或重启守护进程才会恢复。改配置也不会把它重新拉起（避免「改了配置，之前停掉的进程又自己回来了」）。
+- **配置热更新**：守护进程每个检查周期比对配置文件的时间戳，变了就重载。`path/args/cwd/encoding/log` 变化会重启对应子进程；`auto_start` 由 `false` 改为 `true` 会拉起未运行的条目；`auto_start` 改为 `false` 只是不再自动拉起，不会杀掉正在跑的进程。
+- **单实例**：命名互斥体保证同一用户同一会话只有一个守护进程。
+- **不做的事**：不做 CPU / 内存监控、不做崩溃上报、不做远程控制。守护进程只做「状态检查 + 重启 + 记日志」。

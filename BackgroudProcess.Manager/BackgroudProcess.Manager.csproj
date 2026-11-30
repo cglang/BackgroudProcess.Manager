@@ -7,11 +7,13 @@
     <Nullable>enable</Nullable>
     <AssemblyName>bpm</AssemblyName>
     <PublishAot>true</PublishAot>
-    <Version>0.0.2</Version>
+    <Version>0.1.0</Version>
     <Product>bpm</Product>
     <Authors>cglang</Authors>
     <Company>cglang</Company>
     <Copyright>Copyright (c) cglang</Copyright>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
 </Project>
