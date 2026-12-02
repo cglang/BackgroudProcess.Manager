@@ -71,6 +71,7 @@ auto_start = false
 | `cwd` | 工作目录 | `path` 所在目录 |
 | `auto_start` | 守护进程启动时是否自动拉起 | `true` |
 | `restart` | `always` = 退出后一直重试；`never` = 退出后不再重启 | `always` |
+| `delay` | 首次拉起前等待的秒数，`0` = 立即启动（范围 0~86400） | `0` |
 | `encoding` | 日志解码编码，中文控制台程序可写 `gbk` | `utf-8` |
 | `log` | 自定义日志文件路径 | `logs/<名称>.log` |
 
@@ -103,6 +104,8 @@ kill_children_on_exit = true ; 守护进程被强杀时是否连带结束子进�
 | 不自动启动（手动 `bpm start`） | `auto_start = false` |
 
 `restart = always` 使用退避重试：连续失败按 1、2、4、8、16、30 秒递增，稳定运行 60 秒后重新从 1 秒开始，永不放弃。
+
+`delay` 只作用于「首次拉起」：守护进程启动（或配置重载后自动拉起）会先等待指定秒数，期间状态为「等待启动」，`bpm stop` 可立即取消。手动 `bpm start` / `bpm restart` 会跳过延时立即启动；崩溃后的重启走退避，不叠加 `delay`。
 
 ## 安装 / 构建
 
@@ -153,6 +156,7 @@ bpm add worker "C:\apps\worker\worker.exe" --no-auto --restart never --encoding 
 | `--cwd, -w <目录>` | 工作目录 |
 | `--auto` / `--no-auto, -n` | 是否自动启动（默认 `--auto`） |
 | `--restart, -r <always\|never>` | 退出后是否重试（默认 `always`） |
+| `--delay, -d <秒>` | 首次拉起前等待的秒数（默认 `0`） |
 | `--encoding, -e <编码>` | 日志解码编码 |
 | `--log <文件>` | 自定义日志文件 |
 
@@ -162,6 +166,7 @@ bpm add worker "C:\apps\worker\worker.exe" --no-auto --restart never --encoding 
 | --- | --- |
 | 运行中 | 子进程存活 |
 | 启动中 | 正在拉起 |
+| 等待启动 | 处于 `delay` 延时中，尚未拉起 |
 | 等待重启 | 已退出或启动失败，退避等待后重试 |
 | 已失败 | 启动失败 / 异常退出且 `restart = never`，不再重试 |
 | 已退出 | 正常退出且 `restart = never` |

@@ -33,6 +33,9 @@ namespace BackgroudProcess.Manager.Configuration
 
         public RestartPolicy Restart { get; init; } = RestartPolicy.Always;
 
+        /// <summary>守护进程首次拉起前等待的秒数，0 表示立即启动。</summary>
+        public int DelaySeconds { get; init; }
+
         /// <summary>配置文件所在目录，用于解析相对路径。</summary>
         public string BaseDirectory { get; init; } = string.Empty;
 
@@ -52,7 +55,7 @@ namespace BackgroudProcess.Manager.Configuration
 
         public bool HasProgram => !string.IsNullOrWhiteSpace(Path);
 
-        /// <summary>启动参数签名，变化时守护进程会重启该子进程。</summary>
+        /// <summary>启动参数签名，变化时守护进程会重启该子进程。delay 不属于启动参数。</summary>
         public string LaunchSignature => string.Join(
             '\u001f',
             Path, Arguments, WorkingDirectory, Encoding, LogFile ?? string.Empty);

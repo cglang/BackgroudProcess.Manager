@@ -56,7 +56,7 @@ namespace BackgroudProcess.Manager.Configuration
         // ---------------------------------------------------------------- 编辑
 
         public bool AddEntry(string name, string path, string? args, string? cwd, bool autoStart,
-                            RestartPolicy restart, string? encoding, string? logFile, out string error)
+                            RestartPolicy restart, string? encoding, string? logFile, int delaySeconds, out string error)
         {
             error = string.Empty;
 
@@ -64,7 +64,7 @@ namespace BackgroudProcess.Manager.Configuration
             if (Find(name) is not null) { error = $"已存在同名项: {name}"; return false; }
             if (string.IsNullOrWhiteSpace(path)) { error = "path 不能为空"; return false; }
 
-            Apply(name, path, args, cwd, autoStart, restart, encoding, logFile);
+            Apply(name, path, args, cwd, autoStart, restart, encoding, logFile, delaySeconds);
             return true;
         }
 
@@ -97,8 +97,15 @@ namespace BackgroudProcess.Manager.Configuration
                     else { error = "restart 需要 always / never"; return false; }
                     break;
 
+                case "delay":
+                    if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var delay) || delay < 0)
+                    { error = "delay 需要非负整数（秒）"; return false; }
+                    if (delay == 0) ini.Remove(name, "delay");
+                    else ini.Set(name, "delay", Math.Min(delay, 86400).ToString(CultureInfo.InvariantCulture));
+                    break;
+
                 default:
-                    error = $"只支持编辑: path, args, cwd, auto_start, restart, encoding, log（收到 {key}）";
+                    error = $"只支持编辑: path, args, cwd, auto_start, restart, encoding, log, delay（收到 {key}）";
                     return false;
             }
 
@@ -137,7 +144,7 @@ namespace BackgroudProcess.Manager.Configuration
         // ---------------------------------------------------------------- 解析
 
         private void Apply(string name, string path, string? args, string? cwd, bool autoStart,
-                           RestartPolicy restart, string? encoding, string? logFile)
+                           RestartPolicy restart, string? encoding, string? logFile, int delaySeconds)
         {
             ini.Set(name, "path", path);
 
@@ -148,6 +155,9 @@ namespace BackgroudProcess.Manager.Configuration
 
             ini.Set(name, "auto_start", autoStart ? "true" : "false");
             ini.Set(name, "restart", restart == RestartPolicy.Always ? "always" : "never");
+            SetOrRemove(name, "delay", delaySeconds > 0
+                ? Math.Clamp(delaySeconds, 1, 86400).ToString(CultureInfo.InvariantCulture)
+                : null);
 
             ini.Save(FilePath);
         }
@@ -199,6 +209,7 @@ namespace BackgroudProcess.Manager.Configuration
             LogFile = GetValue(name, "log"),
             AutoStart = GetBool(name, "auto_start", true),
             Restart = GetRestart(name, RestartPolicy.Always),
+            DelaySeconds = Math.Clamp(GetInt(name, "delay", 0), 0, 86400),
         };
 
         /// <summary>先取当前段，再回落到 [defaults] 段。</summary>
@@ -263,6 +274,7 @@ namespace BackgroudProcess.Manager.Configuration
             "restart" or "restart_policy" or "policy" => "restart",
             "encoding" or "enc" or "log_encoding" => "encoding",
             "log" or "logfile" or "log_file" => "log",
+            "delay" or "start_delay" or "wait" => "delay",
             _ => key.Trim().ToLowerInvariant()
         };
 
@@ -282,6 +294,7 @@ namespace BackgroudProcess.Manager.Configuration
             ; auto_start  守护进程启动时是否自动拉起
             ; restart     always = 退出后一直重试；never = 退出后不再重启
             ; encoding    日志解码编码，中文控制台程序可写 gbk
+            ; delay       首次拉起前等待的秒数（默认 0，不等待）
             ;
             ; [daemon]
             ; poll = 5

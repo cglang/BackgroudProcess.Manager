@@ -227,7 +227,7 @@ namespace BackgroudProcess.Manager.Supervision
                         : $"已在监管中: {name}（{child.Snapshot().StateText}）");
                 }
 
-                child.Start();
+                child.Start(applyDelay: false);
                 return IpcResponse.Ok($"已启动: {name}");
             }
             finally
@@ -252,10 +252,10 @@ namespace BackgroudProcess.Manager.Supervision
                 gate.Release();
             }
 
-            var wasRunning = child.IsRunning;
+            var wasActive = child.IsRunning || child.State == ChildState.Delayed;
             await child.StopAsync().ConfigureAwait(false);
 
-            return IpcResponse.Ok(wasRunning ? $"已停止: {name}" : $"未在运行: {name}");
+            return IpcResponse.Ok(wasActive ? $"已停止: {name}" : $"未在运行: {name}");
         }
 
         private async Task<IpcResponse> RestartAsync(string name)

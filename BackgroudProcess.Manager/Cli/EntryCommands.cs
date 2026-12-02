@@ -24,6 +24,7 @@ namespace BackgroudProcess.Manager.Cli
                       --cwd,  -w <目录>        工作目录（默认取可执行文件所在目录）
                       --auto / --no-auto       启动守护进程时是否自动拉起（默认 --auto）
                       --restart, -r <always|never>  退出后是否一直重试（默认 always）
+                      --delay, -d <秒>         首次拉起前等待的秒数（默认 0）
                       --encoding, -e <编码>    日志解码编码，如 gbk（默认 utf-8）
                       --log <文件>             自定义日志文件路径
                     """);
@@ -38,6 +39,7 @@ namespace BackgroudProcess.Manager.Cli
             string? logFile = null;
             var autoStart = true;
             var restart = RestartPolicy.Always;
+            var delaySeconds = 0;
 
             for (var i = 2; i < args.Length; i++)
             {
@@ -54,6 +56,13 @@ namespace BackgroudProcess.Manager.Cli
                         break;
                     case "--log" when i + 1 < args.Length:
                         logFile = args[++i];
+                        break;
+                    case "--delay" or "-d" when i + 1 < args.Length:
+                        if (!int.TryParse(args[++i], out delaySeconds) || delaySeconds < 0)
+                        {
+                            Console.WriteLine("--delay 需要非负整数（秒）");
+                            return 1;
+                        }
                         break;
                     case "--restart" or "-r" when i + 1 < args.Length:
                         if (!AppConfig.TryParseRestart(args[++i], out restart))
@@ -75,7 +84,7 @@ namespace BackgroudProcess.Manager.Cli
             }
 
             var config = AppConfig.Load(configPath);
-            if (!config.AddEntry(name, path, arguments, cwd, autoStart, restart, encoding, logFile, out var error))
+            if (!config.AddEntry(name, path, arguments, cwd, autoStart, restart, encoding, logFile, delaySeconds, out var error))
             {
                 Console.WriteLine(error);
                 return 1;
@@ -117,7 +126,7 @@ namespace BackgroudProcess.Manager.Cli
         {
             if (args.Length < 3)
             {
-                Console.WriteLine("用法: bpm edit <名称|序号> <path|args|cwd|auto_start|restart|encoding|log> <值>");
+                Console.WriteLine("用法: bpm edit <名称|序号> <path|args|cwd|auto_start|restart|delay|encoding|log> <值>");
                 return 1;
             }
 

@@ -25,6 +25,9 @@ namespace BackgroudProcess.Manager.Supervision
         private Task[] pumps = [];
         private ProcessLogger? logger;
 
+        /// <summary>延时启动的计划时刻，仅用于对外展示倒计时。</summary>
+        private DateTime? startsAt;
+
         public ChildProcess(ProcessEntry entry, Func<DaemonOptions> options, JobObject? job, Action<string> log)
         {
             Entry = entry;
@@ -61,8 +64,12 @@ namespace BackgroudProcess.Manager.Supervision
 
         public void ReplaceEntry(ProcessEntry entry) => Entry = entry;
 
-        /// <summary>启动监管循环（幂等：已在跑则忽略）。</summary>
-        public void Start()
+        /// <summary>
+        /// 启动监管循环（幂等：已在跑则忽略）。
+        /// <paramref name="applyDelay"/> 为 true 时按配置的 delay 等待后再拉起；
+        /// 手动 start / restart 传 false，立即启动。
+        /// </summary>
+        public void Start(bool applyDelay = true)
         {
             lock (gate)
             {
@@ -75,10 +82,11 @@ namespace BackgroudProcess.Manager.Supervision
                 HasStarted = true;
                 Message = string.Empty;
                 RestartCount = 0;
+                startsAt = null;
                 State = ChildState.Starting;
 
                 var token = cts.Token;
-                loop = Task.Run(() => LoopAsync(token), CancellationToken.None);
+                loop = Task.Run(() => LoopAsync(applyDelay, token), CancellationToken.None);
             }
         }
 
@@ -119,14 +127,15 @@ namespace BackgroudProcess.Manager.Supervision
                 logger = null;
 
                 Pid = 0;
+                startsAt = null;
                 State = ChildState.Stopped;
             }
         }
 
-        public async Task RestartAsync()
+        public async Task RestartAsync(bool applyDelay = false)
         {
             await StopAsync().ConfigureAwait(false);
-            Start();
+            Start(applyDelay);
         }
 
         public ChildSnapshot Snapshot()
@@ -135,17 +144,46 @@ namespace BackgroudProcess.Manager.Supervision
                 ? (int)Math.Max(0, (DateTime.UtcNow - started).TotalSeconds)
                 : 0;
 
-            return new ChildSnapshot(Entry.Name, State, Pid, RestartCount, uptime, LastExitCode, Message);
+            var delayRemaining = 0;
+            if (State == ChildState.Delayed)
+            {
+                DateTime? scheduled;
+                lock (gate) scheduled = startsAt;
+                if (scheduled is { } at)
+                    delayRemaining = (int)Math.Max(0, Math.Ceiling((at - DateTime.UtcNow).TotalSeconds));
+            }
+
+            return new ChildSnapshot(Entry.Name, State, Pid, RestartCount, uptime, LastExitCode, Message, delayRemaining);
         }
 
         // ------------------------------------------------------------ 监管循环
 
-        private async Task LoopAsync(CancellationToken cancellationToken)
+        private async Task LoopAsync(bool applyDelay, CancellationToken cancellationToken)
         {
             var attempt = 0;
 
             try
             {
+                if (applyDelay && Entry.DelaySeconds > 0)
+                {
+                    var scheduled = DateTime.UtcNow.AddSeconds(Entry.DelaySeconds);
+                    lock (gate) startsAt = scheduled;
+
+                    State = ChildState.Delayed;
+                    Message = $"将在 {Entry.DelaySeconds} 秒后启动";
+                    log($"[{Entry.Name}] 延时启动：{Entry.DelaySeconds} 秒后拉起");
+                    WriteChildLog($"[bpm] 延时启动：{Entry.DelaySeconds} 秒后拉起");
+
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(Entry.DelaySeconds), cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        lock (gate) startsAt = null;
+                    }
+                }
+
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     State = ChildState.Starting;
@@ -427,6 +465,7 @@ namespace BackgroudProcess.Manager.Supervision
                 cts = null;
                 loop = null;
                 process = null;
+                startsAt = null;
                 logger?.Dispose();
                 logger = null;
             }

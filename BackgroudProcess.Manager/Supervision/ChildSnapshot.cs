@@ -18,7 +18,10 @@ namespace BackgroudProcess.Manager.Supervision
         Failed = 4,
 
         /// <summary>restart=never 时正常退出。</summary>
-        Exited = 5
+        Exited = 5,
+
+        /// <summary>延时等待中，尚未拉起。</summary>
+        Delayed = 6
     }
 
     /// <summary>守护进程对外暴露的子进程状态快照。</summary>
@@ -29,7 +32,8 @@ namespace BackgroudProcess.Manager.Supervision
         int Restarts,
         int UptimeSeconds,
         int? LastExitCode,
-        string Message)
+        string Message,
+        int DelayRemainingSeconds = 0)
     {
         public string StateText => State switch
         {
@@ -38,6 +42,7 @@ namespace BackgroudProcess.Manager.Supervision
             ChildState.WaitingRestart => "等待重启",
             ChildState.Failed => "已失败",
             ChildState.Exited => "已退出",
+            ChildState.Delayed => "等待启动",
             _ => "已停止"
         };
 
@@ -63,7 +68,8 @@ namespace BackgroudProcess.Manager.Supervision
             Restarts.ToString(CultureInfo.InvariantCulture),
             UptimeSeconds.ToString(CultureInfo.InvariantCulture),
             LastExitCode?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
-            Clean(Message));
+            Clean(Message),
+            DelayRemainingSeconds.ToString(CultureInfo.InvariantCulture));
 
         public static ChildSnapshot? Parse(string line)
         {
@@ -77,7 +83,8 @@ namespace BackgroudProcess.Manager.Supervision
                 int.TryParse(parts[3], out var restarts) ? restarts : 0,
                 int.TryParse(parts[4], out var uptime) ? uptime : 0,
                 int.TryParse(parts[5], out var exit) ? exit : null,
-                parts[6]);
+                parts[6],
+                parts.Length > 7 && int.TryParse(parts[7], out var delayRemaining) ? delayRemaining : 0);
         }
 
         private static string Clean(string text) =>

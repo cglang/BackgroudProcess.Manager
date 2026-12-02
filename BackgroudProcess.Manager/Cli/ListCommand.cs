@@ -59,14 +59,19 @@ namespace BackgroudProcess.Manager.Cli
 
             // 失败/等待重启的原因单独列出来，避免把表格撑宽
             var notes = snapshots.Values
-                .Where(s => s.Message.Length > 0 && s.State is ChildState.Failed or ChildState.WaitingRestart)
+                .Where(s => s.Message.Length > 0 && s.State is ChildState.Failed or ChildState.WaitingRestart or ChildState.Delayed)
                 .ToList();
 
             if (notes.Count > 0)
             {
                 Console.WriteLine();
                 foreach (var note in notes)
-                    Console.WriteLine($"  {note.Name}: {note.Message}");
+                {
+                    var detail = note.State == ChildState.Delayed && note.DelayRemainingSeconds > 0
+                        ? $"还需 {note.DelayRemainingSeconds} 秒启动"
+                        : note.Message;
+                    Console.WriteLine($"  {note.Name}: {detail}");
+                }
             }
 
             Console.WriteLine();
